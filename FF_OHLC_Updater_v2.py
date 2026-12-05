@@ -57,6 +57,29 @@ Tomorrow's run fetches it again, settled, through the ten-day overlap window.
 This also stops an unsettled row from overwriting a good stored one, since the
 merge lets new rows win on a shared date.
 
+AN UNFINISHED DAY IS NOT DATA EITHER (the 1 December 2026 incident)
+------------------------------------------------------------------
+The 30 November run was started by GitHub about 14 hours late, at 09:37 IST on 1
+December - after the market had opened. Yahoo served a row dated 1 December for a
+session in progress: complete in all four prices, so the null-field check let it
+through, but carrying 15% of a normal day's volume. 641 of 741 files stored it as
+if the day had closed.
+
+That alone was harmless. What broke the pipeline was the next run, which compares
+the stored history with the freshly fetched rows on the days they share and
+quarantines a symbol whose overlap is not on one scale (spread above 2%). The
+stored 1 December close and the settled 1 December close differ by more than 2%
+for roughly a third of the market, so far more than the tolerance of 15 symbols
+were refused and the run failed. A failed run leaves the files untouched, so the
+unfinished bar stayed on disk and every later run failed the same way: 2, 3 and 4
+December. A failure that keeps its own cause in place does not clear itself.
+
+Two rules now stop it. (1) A bar dated after the last SETTLED day is never merged;
+a corporate action dated after it is held back with it. (2) The newest stored bar
+is the one row that could ever have been captured unfinished, so it is not used
+as evidence of scale - the settled row simply replaces it. Every older shared day
+is still compared, and the seam check still catches a real break.
+
 FAILURE POLICY
 --------------
 A symbol that fails any gate is left EXACTLY as it was on disk and reported.
@@ -83,7 +106,8 @@ import os
 import sys
 import time
 import tempfile
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
+from datetime import time as dtime
 
 import numpy as np
 import pandas as pd
@@ -96,7 +120,14 @@ REQUEST_DELAY   = 0.3     # polite pacing between symbols
 OVERLAP_DAYS    = 10      # re-fetch this much already-stored history to check the join
 FACTOR_TOL      = 0.12    # claimed factor must match the observed price ratio within 12%
 MAX_DAILY_MOVE  = 0.35    # an unexplained day beyond +/-35% quarantines the symbol
-MIN_FACTOR      = 1.05    # below this a "split" is noise, not an event
+MIN_FACTOR      = 1.05    # a factor this close to 1, either way, is noise, not an event
+
+# A daily bar is trusted only once its day is over and the vendor has had time to
+# finish it. NSE closes at 15:30 IST; the bar is accepted from 17:00 IST onward.
+# Before that, the row Yahoo serves for "today" is a snapshot of a session still
+# in progress - the right shape, the wrong numbers.
+IST          = timezone(timedelta(hours=5, minutes=30))
+SETTLE_AFTER = dtime(17, 0)
 
 # Structural gates apply from here onward, not to the whole series.
 # 61 of the 751 stored files carry rows where Open/High/Low are 0 while Close is
@@ -139,12 +170,32 @@ def observed_ratio(new: pd.DataFrame, ex_date: pd.Timestamp):
     return b / a
 
 
+def last_settled_date(now_ist: datetime) -> date:
+    """The latest trading date whose daily bar may be trusted at this moment.
+
+    From 17:00 IST the day's own bar counts; before that, only the previous
+    calendar day's. Weekends and holidays need no special case: no bar exists for
+    them, so nothing is held back that was ever there."""
+    d = now_ist.date()
+    return d if now_ist.time() >= SETTLE_AFTER else d - timedelta(days=1)
+
+
+def is_event(factor) -> bool:
+    """A corporate-action factor big enough to mean something, in either
+    direction. A split or bonus divides the price (factor above 1); a share
+    consolidation - a reverse split - multiplies it (factor below 1, e.g. 0.1
+    for ten old shares into one). The first version tested only `factor >= 1.05`,
+    so every consolidation was read as noise: CCAVENUE's 10:1 consolidation of
+    13 October 2026 was ignored and the symbol quarantined every day after."""
+    return factor is not None and factor > 0 and max(factor, 1 / factor) >= MIN_FACTOR
+
+
 def vet_action(claimed: float, observed: float | None):
     """Decide whether a claimed corporate action may be applied.
 
     Returns (verdict, note) where verdict is 'apply', 'ignore' or 'quarantine'.
     """
-    if claimed is None or claimed < MIN_FACTOR:
+    if not is_event(claimed):
         return "ignore", "factor below the noise floor"
     if observed is None:
         return "quarantine", "no overlap around the ex-date, so the factor cannot be verified"
@@ -242,12 +293,24 @@ def rescale_all(df: pd.DataFrame, factor: float) -> pd.DataFrame:
     return out
 
 
-def overlap_ratio(hist: pd.DataFrame, new: pd.DataFrame):
+def overlap_ratio(hist: pd.DataFrame, new: pd.DataFrame, skip_newest: bool = True):
     """How the stored history compares with the fetched block on the days they
-    share. Returns (median ratio, spread, n) or None when they do not meet."""
+    share. Returns (median ratio, spread, n) or None when they do not meet.
+
+    The newest stored bar is left out of the comparison (when at least three
+    other shared days remain). It is the only row that could ever have been
+    written before its day finished, and it is about to be replaced by the
+    settled one in merge(), so it says nothing reliable about SCALE. Using it
+    turned one early snapshot into a permanent quarantine - see the module
+    docstring. A real scale break is still caught: every older shared day is
+    compared, and check_join() looks for a cliff at the seam afterwards."""
     j = hist.merge(new, on="Date", suffixes=("_h", "_n"))
     if j.empty:
         return None
+    if skip_newest:
+        older = j[j.Date < hist.Date.max()]
+        if len(older) >= 3:
+            j = older
     r = (pd.to_numeric(j.Close_h, errors="coerce") /
          pd.to_numeric(j.Close_n, errors="coerce")).replace([np.inf, -np.inf], np.nan).dropna()
     if r.empty:
@@ -306,12 +369,15 @@ def atomic_write(df: pd.DataFrame, path: str):
             os.remove(tmp)
 
 
-def update_one(symbol, hist, new, splits, from_date):
+def update_one(symbol, hist, new, splits, from_date, settled_through=None):
     """The whole decision for one symbol, as a pure function.
 
     hist   — what is on disk
     new    — freshly fetched rows, overlapping hist by OVERLAP_DAYS
     splits — [(ex_date, claimed_factor)] reported by the feed inside the window
+    settled_through — the last date whose bar is final (see last_settled_date);
+             rows after it, and corporate actions dated after it, are held back.
+             None means no restriction (the offline tests).
 
     Returns (frame_or_None, status, notes)
     """
@@ -337,11 +403,37 @@ def update_one(symbol, hist, new, splits, from_date):
         return None, "no_new_data", notes + [
             "every fetched bar was incomplete; nothing to merge"]
 
+    # 0b. Hold back a day that has not finished. A row dated after the last
+    #     settled day is a snapshot of a session in progress: complete in all
+    #     four prices, so step 0 cannot see it, and wrong. A corporate action
+    #     dated after that day goes with it - its ex-date row is exactly the
+    #     one being held, so it could not be verified yet and must not be
+    #     quarantined for that. Both are picked up by the first run after the
+    #     day settles, through the ten-day overlap.
+    if settled_through is not None:
+        cutoff = pd.Timestamp(settled_through).normalize()
+        early = new.Date > cutoff
+        if early.any():
+            held = [str(pd.Timestamp(d).date()) for d in new.loc[early, "Date"]]
+            notes.append(f"{len(held)} bar(s) for a day not yet settled held back, "
+                         f"not merged: " + ", ".join(held[:3]))
+            new = new[~early].reset_index(drop=True)
+        late = [(d, f) for d, f in splits if pd.Timestamp(d).normalize() > cutoff]
+        if late:
+            splits = [(d, f) for d, f in splits if pd.Timestamp(d).normalize() <= cutoff]
+            notes.append("corporate action dated after the last settled day held "
+                         "back: " + ", ".join(f"{pd.Timestamp(d).date()} ({f:.4g})"
+                                              for d, f in late))
+        if new.empty:
+            return None, "no_new_data", notes + ["nothing settled to merge"]
+
     # 1. Normalise the fetched block onto one scale — its own latest one.
     factor_product = 1.0
+    unseen = []     # real-sized actions the fetched block shows no jump for
     for ex_date, claimed in sorted(splits, key=lambda z: z[0]):
         ex_date = pd.Timestamp(ex_date).normalize()
-        verdict, why = vet_action(claimed, observed_ratio(new, ex_date))
+        observed = observed_ratio(new, ex_date)
+        verdict, why = vet_action(claimed, observed)
         notes.append(f"{ex_date.date()}: {verdict} — {why}")
         if verdict == "quarantine":
             return None, "quarantined", notes
@@ -349,6 +441,12 @@ def update_one(symbol, hist, new, splits, from_date):
             new = rescale_before(new, ex_date, claimed)
             applied.append((ex_date, claimed))
             factor_product *= claimed
+        elif is_event(claimed) and observed is not None \
+                and abs(observed - 1.0) <= FACTOR_TOL:
+            # No jump inside the fetched block. Either the action never touched
+            # the equity (the ZEEL class) or the feed has ALREADY put its whole
+            # history on the new scale. Step 2 tells them apart.
+            unseen.append((ex_date, claimed))
 
     # 2. Ask the overlap where the stored history sits relative to that scale.
     #    A ratio of 1 means the history is already current — which is the case
@@ -365,11 +463,30 @@ def update_one(symbol, hist, new, splits, from_date):
         return None, "quarantined", notes + [
             f"the overlap is not on one consistent scale across its {n} shared days "
             f"(spread {spread:.1%}, median ratio {med:.4f})"]
+    unseen_product = float(np.prod([f for _, f in unseen])) if unseen else 1.0
     if abs(med - 1.0) <= FACTOR_TOL:
         pass                                    # history already current
     elif abs(med - factor_product) / factor_product <= FACTOR_TOL:
         hist = rescale_all(hist, med)           # history predates the action
         notes.append(f"history rescaled by {med:.4g} to meet the new rows")
+    elif unseen and abs(med - factor_product * unseen_product) \
+            / (factor_product * unseen_product) <= FACTOR_TOL:
+        # The feed had already adjusted its own history for an action it
+        # declares, so the block shows no jump - but the stored history sits
+        # off by exactly that declared factor. Two independent measures agree:
+        # the feed's claim and the gap between the feed and us. That is a real
+        # equity action, so the stored history moves onto the new scale.
+        #
+        # The non-equity case cannot pass here. ZEEL's 21:1 bonus preference
+        # shares never moved the price, so its overlap ratio stays 1 and the
+        # first branch above takes it, unchanged. And a gap the claim does not
+        # explain still quarantines below.
+        hist = rescale_all(hist, med)
+        for d, f in unseen:
+            applied.append((d, f))
+        notes.append(f"feed had already adjusted for "
+                     + ", ".join(f"{d.date()} (factor {f:.4g})" for d, f in unseen)
+                     + f"; history rescaled by {med:.4g} to meet it")
     else:
         return None, "quarantined", notes + [
             f"the overlap says the stored history is {med:.4f}x the incoming prices, "
@@ -417,7 +534,11 @@ def yahoo_fetch(symbol, start, end):
 # --------------------------------------------------------------------------
 
 def run(symbols=None, dry_run=False):
-    today = date.today()
+    now_ist = datetime.now(IST)
+    today = now_ist.date()
+    settled_through = last_settled_date(now_ist)
+    print(f"clock {now_ist:%Y-%m-%d %H:%M} IST; bars are trusted through "
+          f"{settled_through}")
     files = sorted(f for f in os.listdir(OHLC_DIR) if f.endswith(".csv"))
     if symbols:
         want = set(symbols)
@@ -435,10 +556,10 @@ def run(symbols=None, dry_run=False):
             report[sym] = dict(status="empty_file", notes=[])
             continue
 
+        # No "already up to date" shortcut. The newest stored bar must always be
+        # re-fetched: if it was ever captured unfinished, this is the run that
+        # replaces it with the settled one. A re-run is idempotent.
         last = hist.Date.max().date()
-        if last >= today:
-            report[sym] = dict(status="up_to_date", notes=[])
-            continue
         from_date = last - timedelta(days=OVERLAP_DAYS)
 
         try:
@@ -448,7 +569,7 @@ def run(symbols=None, dry_run=False):
             time.sleep(REQUEST_DELAY)
             continue
 
-        frame, status, notes = update_one(sym, hist, new, splits, last)
+        frame, status, notes = update_one(sym, hist, new, splits, last, settled_through)
         report[sym] = dict(status=status, notes=notes)
         if status == "quarantined":
             quarantined.append(sym)
@@ -634,7 +755,140 @@ def selftest():
               and str(holed.Date.iloc[50].date()) in msg)
     report("the NaN gate names the date and the column", passed, msg)
 
-    print("\n" + ("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
+    # 12. the CCAVENUE case, 13 October 2026: a 10:1 consolidation the feed
+    #     reports as 0.1 and has ALREADY applied to its whole history, so the
+    #     fetched block shows no jump while our stored rows sit at 0.1x.
+    def flat_dd(f):
+        return 1 - f.Close.min() / f.Close.cummax().max()
+
+    pre_c = base.iloc[95:].copy()
+    for c in ("Open", "High", "Low", "Close"):
+        pre_c[c] = pre_c[c] * 10.0
+    frame12, status12, notes12 = update_one("C", hist, pre_c, [(ex, 0.1)], hist.Date.max())
+    passed = (status12 == "ok" and frame12 is not None and flat_dd(frame12) < 0.05
+              and abs(frame12.Close.iloc[0] - 1000.0) < 1e-6
+              and abs(frame12.Volume.iloc[0] - 100.0) < 1e-6)
+    report("consolidation already in the feed: history moves x10, no cliff", passed,
+           notes12[-2] if status12 == "ok" and len(notes12) > 1
+           else (notes12[-1] if notes12 else status12))
+
+    # 13. the same, the other way: a 1->5 split the feed has already applied.
+    pre_s = rescale_all(base.iloc[95:].copy(), 5.0)
+    frame13, status13, notes13 = update_one("P", hist, pre_s, [(ex, 5.0)], hist.Date.max())
+    passed = (status13 == "ok" and frame13 is not None and flat_dd(frame13) < 0.05
+              and abs(frame13.Close.iloc[0] - 20.0) < 1e-6)
+    report("split already in the feed: history moves /5, no cliff", passed,
+           notes13[-1] if notes13 else status13)
+
+    # 14. a consolidation the feed has NOT pre-adjusted: the x10 jump sits
+    #     inside the fetched block and is applied the ordinary way.
+    raw_c = base.iloc[95:].copy()
+    for c in ("Open", "High", "Low", "Close"):
+        raw_c.loc[raw_c.Date >= ex, c] = raw_c.loc[raw_c.Date >= ex, c] * 10.0
+    frame14, status14, notes14 = update_one("D", hist, raw_c, [(ex, 0.1)], hist.Date.max())
+    passed = (status14 == "ok" and frame14 is not None and flat_dd(frame14) < 0.05
+              and abs(frame14.Close.iloc[0] - 1000.0) < 1e-6)
+    report("unadjusted consolidation: jump applied, no false 90% drop", passed,
+           notes14[-1] if notes14 else status14)
+
+    # 15. a consolidation already applied to OUR history on an earlier run, the
+    #     feed still repeating the claim inside the window: leave it alone.
+    done_c = rescale_all(base.iloc[:100].copy(), 0.1)
+    frame15, status15, notes15 = update_one("E", done_c, pre_c, [(ex, 0.1)],
+                                            done_c.Date.max())
+    passed = (status15 == "ok" and frame15 is not None and flat_dd(frame15) < 0.05
+              and abs(frame15.Close.iloc[0] - 1000.0) < 1e-6)
+    report("consolidation already in our history is not applied twice", passed,
+           notes15[-1] if notes15 else status15)
+
+    # 16. a declared action the overlap does NOT bear out still quarantines:
+    #     the feed claims 0.1 but our history sits at 0.5x, not 0.1x.
+    odd = base.iloc[95:].copy()
+    for c in ("Open", "High", "Low", "Close"):
+        odd[c] = odd[c] * 2.0
+    _, status16, notes16 = update_one("F", hist, odd, [(ex, 0.1)], hist.Date.max())
+    report("a gap the declared action does not explain is quarantined",
+           status16 == "quarantined", notes16[-1] if notes16 else status16)
+
+    # 17. the ZEEL guard survives the new branch: a large claimed factor, no
+    #     price move anywhere, history already current -> ignored, not applied.
+    frame17, status17, notes17 = update_one("Z2", hist, base.iloc[95:].copy(),
+                                            [(ex, 22.0)], hist.Date.max())
+    passed = (status17 == "ok" and frame17 is not None
+              and abs(frame17.Close.iloc[0] - 100.0) < 1e-6
+              and "corporate action" not in notes17[-1])
+    report("non-equity bonus still not applied after the change", passed,
+           notes17[-1] if notes17 else status17)
+
+    # 18. THE 1 DECEMBER 2026 INCIDENT. The newest stored bar was written before
+    #     its day finished, so it sits 3% off the settled one. The next run must
+    #     replace it, not quarantine the symbol on it - and must not leave it
+    #     behind for every later run to trip over.
+    early_hist = base.iloc[:100].copy()
+    for c in ("Open", "High", "Low", "Close"):
+        early_hist.loc[early_hist.index[-1], c] = early_hist.loc[early_hist.index[-1], c] * 0.97
+    nxt_day = base.iloc[95:101].copy()                    # settled bars + one new day
+    ctl = overlap_ratio(early_hist, nxt_day, skip_newest=False)
+    report("control: counting the newest stored bar reproduces the old refusal",
+           ctl is not None and ctl[1] > 0.02, f"spread {ctl[1]:.1%}" if ctl else "")
+    frame18, status18, notes18 = update_one("I", early_hist, nxt_day, [], early_hist.Date.max())
+    passed = (status18 == "ok" and frame18 is not None and len(frame18) == 101
+              and abs(float(frame18.loc[frame18.Date == early_hist.Date.max(), "Close"].iloc[0])
+                      - 100.0) < 1e-9)
+    report("an unfinished newest stored bar is replaced by the settled one", passed,
+           notes18[-1] if notes18 else status18)
+
+    # 19. ...but the allowance is for that one row only. An OLDER shared day that
+    #     disagrees is still a scale problem and still quarantines.
+    older_off = base.iloc[:100].copy()
+    for c in ("Open", "High", "Low", "Close"):
+        older_off.loc[older_off.index[-3], c] = older_off.loc[older_off.index[-3], c] * 0.97
+    _, status19, notes19 = update_one("O", older_off, nxt_day, [], older_off.Date.max())
+    report("an older shared day that disagrees is still quarantined",
+           status19 == "quarantined", notes19[-1] if notes19 else status19)
+
+    # 20. a day that has not finished is held back, not merged.
+    session = base.iloc[95:].copy()                        # last row = "today"
+    cutoff = rng[118]
+    frame20, status20, notes20 = update_one("H", hist, session, [], hist.Date.max(), cutoff)
+    passed = (status20 == "ok" and frame20 is not None and len(frame20) == 119
+              and frame20.Date.max() == cutoff and "not yet settled" in " ".join(notes20))
+    report("a bar for a day still in progress is held back, not merged", passed,
+           notes20[0] if notes20 else status20)
+
+    # 21. a corporate action dated on that unfinished day goes with it: held,
+    #     not quarantined for want of a post-ex-date row to verify against.
+    split_day = base.iloc[95:].copy()
+    for c in ("Open", "High", "Low", "Close"):
+        split_day.loc[split_day.Date == rng[119], c] = split_day.loc[split_day.Date == rng[119], c] / 5.0
+    frame21, status21, notes21 = update_one("X", hist, split_day, [(rng[119], 5.0)],
+                                            hist.Date.max(), cutoff)
+    passed = (status21 == "ok" and frame21 is not None and len(frame21) == 119
+              and flat_dd(frame21) < 0.05 and "held back" in " ".join(notes21))
+    report("an action dated on the unfinished day is held back with it", passed,
+           " | ".join(notes21)[:110] if notes21 else status21)
+
+    # 22. everything fetched is beyond the settled day -> nothing to do, no error.
+    only_today = base.iloc[119:120].copy()
+    frame22, status22, _ = update_one("W", hist, only_today, [], hist.Date.max(), cutoff)
+    report("a block holding only unfinished days is no_new_data, not quarantine",
+           status22 == "no_new_data" and frame22 is None, status22)
+
+    # 23. the clock rule, in IST: before 17:00 yesterday's bar is the last one
+    #     that counts; from 17:00 the day's own bar does.
+    ist = lambda y, mo, d, h, mi: datetime(y, mo, d, h, mi, tzinfo=IST)
+    checks = [
+        (ist(2026, 12, 1, 9, 37),  date(2026, 11, 30)),    # the incident: market open
+        (ist(2026, 12, 1, 16, 59), date(2026, 11, 30)),
+        (ist(2026, 12, 1, 17, 0),  date(2026, 12, 1)),
+        (ist(2026, 12, 1, 19, 0),  date(2026, 12, 1)),     # the scheduled time
+        (ist(2026, 12, 2, 3, 30),  date(2026, 12, 1)),     # a delayed overnight run
+    ]
+    passed = all(last_settled_date(t) == want for t, want in checks)
+    report("the settle clock: 09:37 holds the day back, 19:00 and 03:30 next day do not",
+           passed, ", ".join(f"{t:%d %H:%M}->{last_settled_date(t)}" for t, _ in checks[:3]))
+
+    print("\n" +("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
     return 0 if ok else 1
 
 

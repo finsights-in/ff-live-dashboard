@@ -6,7 +6,7 @@ running, diagnose a failure, and fix it, without any other source of context.
 Everything the system needs to be understood lives in this repository. Nothing
 is held in anyone's chat history.
 
-Last revised: 30 September 2026.
+Last revised: 5 December 2026 (price updater: unfinished days are held back; see 6.3).
 
 ---
 
@@ -451,6 +451,48 @@ split the price does not confirm, that is a data decision. If Yahoo has
 renamed the symbol, `yahoo_fetch()` builds the ticker as `f"{symbol}.NS"` and
 has **no mapping table today** — one would have to be added there.
 
+**The price step fails with "FAILING THE RUN: N quarantined, above the
+tolerance of 15" — and it fails the same way every day (first seen 1–5
+December 2026).**
+Symptom: the "Refresh OHLC data" step ends red after ~6–7 minutes. Dozens of
+symbols show: `1 incomplete bar(s) dropped …; the overlap is not on one
+consistent scale across its 5 shared days (spread 2.1%, median ratio 1.0000)`.
+The *median ratio is 1.0000* and the spread is small (2–4%): that is not a
+split — one shared day disagrees, the rest agree. The dashboard stays on the
+last good day (`docs/data/meta.json` → `as_of`).
+Cause: the scheduled run of 30 Nov started about 14½ hours late (09:37 IST on
+1 Dec, while the market was open). Yahoo returned a complete-looking bar for
+the day in progress, and the updater stored it. Next day the settled close
+differed from that stored bar by more than the 2% overlap tolerance, so the
+symbol was quarantined; with 119 symbols quarantined (tolerance 15) the run
+failed. A failed run writes nothing, so the partial bar stayed on disk and
+every later run failed identically.
+Fix (code, 5 Dec 2026): `FF_OHLC_Updater_v2.py` now (1) never merges a bar
+dated after the last *settled* day — a day counts as settled from 17:00 IST
+(`SETTLE_AFTER`); a corporate action dated on an unsettled day is held back
+with it; (2) does not use the newest stored bar as scale evidence, so the
+settled row simply overwrites it; (3) no longer skips a symbol whose newest
+bar is already today, so a legacy partial bar is repaired on the next run.
+The run prints `clock … IST; bars are trusted through …`.
+Check after deploying: Run workflow once; the OHLC step should show that clock
+line and a quarantine count below 15. Self-test now has 29 checks.
+If it recurs: look at the *median ratio*. ≈1.0000 with a small spread = a
+stored bar is off (unfinished day); anything else (0.5, 10, 0.2) = a real
+scale change, handle as a corporate action.
+
+**Consolidation (reverse split) or a split the feed had already adjusted gets
+quarantined (CCAVENUE, 2026).**
+Symptom: one symbol quarantined with "the overlap says the stored history is
+10.0000x the incoming prices, which no declared action explains" while the
+declared action is a consolidation.
+Cause: the updater only knew how to apply a split whose ex-date was *ahead of*
+our stored history. When Yahoo has already adjusted its whole history, or the
+action is a consolidation, the overlap ratio equals the action factor and was
+read as an unexplained scale shift.
+Fix: the updater recognises an action whose factor matches the overlap, rescales
+stored history to meet the feed and logs `feed had already adjusted for <date>`.
+Non-equity "bonus" items (preference shares, debentures) are still refused.
+
 ---
 
 ### 6.4 Things that look like failures but are not
@@ -458,7 +500,8 @@ has **no mapping table today** — one would have to be added there.
 - **The dashboard still shows yesterday at 8–11 PM.** The daily job is
   scheduled for 19:00 IST, but GitHub starts scheduled runs late when its
   runners are busy. Measured September 2026: runs started **4½ to 7 hours
-  late** — 23:32 IST (25 Sep), 01:42 IST (28 Sep's run), 00:19 IST (29 Sep's
+  late** (November: 7–9 hours; 30 Nov 2026: **14½ hours**, after the next
+  market open — this is what caused the December failure, see 6.3) — 23:32 IST (25 Sep), 01:42 IST (28 Sep's run), 00:19 IST (29 Sep's
   run). So the dashboard normally updates **around midnight to 2 AM IST**.
   Check the next morning, not the same evening. Only if the next morning
   still shows the previous trading day is something wrong. To update sooner,
@@ -621,7 +664,8 @@ The ingest already knows how to read it.
 ### 9.2 Silently stale symbols
 
 Symbols quarantined every day are invisible because 4 < 15 and the quarantine
-list is gitignored. See 6.3, last entry. **Fix:** commit
+list is gitignored. As of 5 Dec 2026 the long-stale ones are HEG, PGIL,
+INDIAGLYCO, POLICYBZR (and CCAVENUE until the consolidation fix is live). See 6.3, last entry. **Fix:** commit
 `ohlc_quarantine.txt`, or have the health check's "symbols behind" list looked
 at monthly (it does this).
 
