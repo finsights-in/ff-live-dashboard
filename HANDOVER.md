@@ -6,7 +6,7 @@ running, diagnose a failure, and fix it, without any other source of context.
 Everything the system needs to be understood lives in this repository. Nothing
 is held in anyone's chat history.
 
-Last revised: 5 December 2026 (price updater: unfinished days are held back; see 6.3).
+Last revised: 6 December 2026 (corporate-action ledger now written by the updater and honoured by the acceptance test; see 6.3 and 9.1).
 
 ---
 
@@ -493,6 +493,34 @@ Fix: the updater recognises an action whose factor matches the overlap, rescales
 stored history to meet the feed and logs `feed had already adjusted for <date>`.
 Non-equity "bonus" items (preference shares, debentures) are still refused.
 
+**Signal engine acceptance test fails on TECHM only, prices exactly 2x apart
+(a split, bonus or consolidation in a stock that has a reference trade).**
+Symptom: `ACCEPTANCE TEST FAILED`; `entry_price` and `target_ath` differ for a
+handful of trades of ONE symbol, all by the same factor (2.0, 5.0, 0.1 ...);
+the trade set, dates, exit reasons and `ret_pct` all match. First seen 6 Dec
+2026, Tech Mahindra 1:1 bonus, ex-date 30 Nov 2026 (the daily job stopped before
+the scan, so the dashboard stayed on 1 Dec).
+Cause: not a rule change. The frozen reference holds prices as they stood the
+day it was issued; at an action the updater rescales the stored history (it must,
+or every split fakes a 40% drawdown), so the engine's older prices move by the
+factor and the reference's do not.
+Fix (code, 6 Dec 2026): the updater now appends every action that actually moved
+the stored prices to `corporate_actions.csv` (`symbol,ex_date,factor,applied`;
+one line per symbol + ex-date; refused non-equity bonuses and actions the history
+already reflected are never written). `--verify` reads that ledger and divides
+the reference's pre-ex-date `entry_price` / `target_ath` by the recorded factor
+before comparing (tolerance 5e-5 on those adjusted prices). It prints
+`corporate-action scale applied to N reference trade(s)`.
+What is still strict: the set of trades, dates, exit reasons, exit dates and
+`ret_pct` (0.01 pp) - a split cannot change a return, so a matching `ret_pct`
+is the proof the adjusted trade is the same trade. A scale gap with no ledger
+line still fails exactly as before. The frozen reference file is never edited.
+If it still fails after a split: check that `corporate_actions.csv` has the
+symbol's line and that its factor equals the ratio in the failure output; a
+missing line means the updater did not rescale that symbol (look for its
+quarantine note), not that the test should be relaxed.
+Self-test now has 32 checks (4 for the ledger).
+
 ---
 
 ### 6.4 Things that look like failures but are not
@@ -649,17 +677,19 @@ Recorded from the full repository audit of 29 September
 (`handover/notes/FF_Repository_Audit_2026-09-29.md`). None is urgent; all are
 real.
 
-### 9.1 New corporate actions do not reach the fundamentals
+### 9.1 New corporate actions did not reach the fundamentals — updater half DONE 6 Dec 2026
 
 `FF_fundamentals_ingest_v3.py` restates EPS for splits by reading
-`corporate_actions.csv`. **Nothing writes that file.** The price updater vets
-splits every day but records none of them. Historical splits are already in
-`split_factor` (9,732 rows), so the base is correct up to the v3 seed (early
-September 2026). From then on, a split rescales the price history correctly
-but leaves EPS on the old scale, which suppresses that symbol's 8-quarter EPS
-test for eight quarters. **Fix:** make `FF_OHLC_Updater_v2.py` append each
-accepted action to `corporate_actions.csv` (`symbol,ex_date,factor,applied`).
-The ingest already knows how to read it.
+`corporate_actions.csv`. Until 6 Dec 2026 nothing wrote that file. **Now
+`FF_OHLC_Updater_v2.py` appends each action that moved the stored prices**
+(`symbol,ex_date,factor,applied`, once per symbol + ex-date), and the signal
+engine's `--verify` reads the same file (6.3, TECHM entry). The ingest sets
+`applied=True` after it has restated EPS, so the file serves both readers.
+**Still to watch:** the first weekly fundamentals run after an action should
+print `corporate-action ledger: N events`. Whether Screener has already
+restated its own EPS for a bonus before the ingest multiplies it again is
+unverified; check the first real case (TECHM) by looking at its newest EPS rows
+against the price scale before trusting its 8-quarter EPS flag.
 
 ### 9.2 Silently stale symbols
 
@@ -717,6 +747,29 @@ grievance details. Real India 10-year **yield** needs an FBIL/CCIL source (the
 NSE G-Sec index is not a yield). Micro Cap needs its own 8-quarter flag rebuild
 before it can be published. Model Portfolio engine must be re-run on the
 358-trade set. Survivorship bias remains unquantified.
+
+### 9.8 Live fundamentals may be standalone where the backtest is consolidated
+
+The backtest basis is Prowess, consolidated. `FF_Screener_Fundamentals_Scraper.py`
+`fetch_ticker` requests `/company/X/consolidated/` first and, on a 404 or ANY
+error, falls back to `/company/X/` (standalone) without recording which one it
+got. A read-only comparison of stored live Sales against both Screener pages
+(6 Dec 2026, 751 symbols) found the stored value equal to the STANDALONE figure
+where a consolidated page exists for 482 symbols; 14 open Nifty 500 signals and
+8 Micro signals depend on such symbols, and 149 further symbols are possible
+missed signals. This is a measured finding on Sales only; PAT and EPS were not
+compared. **Fix (not yet made, owner decision):** consolidated first, standalone
+only when no consolidated page exists, record `basis` in `fundamentals_master.csv`,
+re-derive the affected flags. The ledgers are append-only: how to treat any
+published entry that proves wrong is a decision for the strategy owner and
+compliance, not a code change.
+
+### 9.9 Newly listed stocks pass the 8-quarter test on a short history
+
+AGL's live signal rests on very few reported quarters, so "highest of the last 8"
+is trivially met. No engine change has been made. A minimum-history rule (for
+example at least 4 reported quarters) would also touch Nifty 500 and changes the
+published rules; it needs the strategy owner's decision.
 
 ---
 

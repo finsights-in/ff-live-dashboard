@@ -115,6 +115,7 @@ import pandas as pd
 OHLC_DIR   = "ohlc_data"
 REPORT     = "ohlc_update_report.json"
 QUARANTINE = "ohlc_quarantine.txt"
+CA_LEDGER  = "corporate_actions.csv"   # symbol,ex_date,factor,applied - see record_actions()
 
 REQUEST_DELAY   = 0.3     # polite pacing between symbols
 OVERLAP_DAYS    = 10      # re-fetch this much already-stored history to check the join
@@ -353,6 +354,39 @@ def merge(hist: pd.DataFrame, new: pd.DataFrame) -> pd.DataFrame:
     return out[COLS]
 
 
+def record_actions(symbol, actions, path=None):
+    """Append corporate actions that moved a symbol's stored prices to the ledger.
+
+    This is the file HANDOVER 9.1 asked for. It has two readers:
+      * FF_fundamentals_ingest_v3.py restates EPS for the split (column `applied`
+        there means "applied to EPS"; this function always writes False);
+      * FF_Signal_Engine_v2.py --verify, which divides the frozen reference's
+        pre-ex-date prices by the factor, so the acceptance test compares like
+        with like instead of failing on every split or bonus (HANDOVER 6.3).
+    An action is recorded once: symbol + ex_date is the key, so re-runs are
+    idempotent. Called BEFORE the prices are written, so a crash in between
+    leaves a ledger line and unadjusted prices - which the next run repairs
+    (it sees the split again) and which fails loudly, never quietly, until then.
+    """
+    path = path or CA_LEDGER
+    cols = ["symbol", "ex_date", "factor", "applied"]
+    old = pd.read_csv(path) if os.path.exists(path) else pd.DataFrame(columns=cols)
+    have = set(zip(old.symbol, pd.to_datetime(old.ex_date).dt.strftime("%Y-%m-%d")))
+    rows = []
+    for d, f in actions:
+        key = (symbol, pd.Timestamp(d).strftime("%Y-%m-%d"))
+        if key in have:
+            continue
+        have.add(key)
+        rows.append(dict(symbol=symbol, ex_date=key[1], factor=float(f), applied=False))
+    if rows:
+        out = pd.concat([old, pd.DataFrame(rows)], ignore_index=True)[cols]
+        tmp = path + ".tmp"
+        out.to_csv(tmp, index=False)
+        os.replace(tmp, path)
+    return len(rows)
+
+
 def atomic_write(df: pd.DataFrame, path: str):
     d = os.path.dirname(os.path.abspath(path))
     fd, tmp = tempfile.mkstemp(dir=d, suffix=".tmp")
@@ -369,7 +403,8 @@ def atomic_write(df: pd.DataFrame, path: str):
             os.remove(tmp)
 
 
-def update_one(symbol, hist, new, splits, from_date, settled_through=None):
+def update_one(symbol, hist, new, splits, from_date, settled_through=None,
+               actions_out=None):
     """The whole decision for one symbol, as a pure function.
 
     hist   — what is on disk
@@ -378,10 +413,17 @@ def update_one(symbol, hist, new, splits, from_date, settled_through=None):
     settled_through — the last date whose bar is final (see last_settled_date);
              rows after it, and corporate actions dated after it, are held back.
              None means no restriction (the offline tests).
+    actions_out — optional list. Every corporate action that actually MOVED the
+             stored history is appended to it as (ex_date, declared_factor). An
+             action the history already reflected (it was applied by an earlier
+             run and is only visible again through the ten-day overlap) is NOT
+             appended: the ledger must say "this changed the stored prices",
+             because the acceptance test uses it to undo exactly that change.
 
     Returns (frame_or_None, status, notes)
     """
     notes, applied = [], []
+    moved = False          # did an action change the STORED history this run?
     if new is None or new.empty:
         return None, "no_new_data", ["feed returned nothing"]
 
@@ -468,6 +510,7 @@ def update_one(symbol, hist, new, splits, from_date, settled_through=None):
         pass                                    # history already current
     elif abs(med - factor_product) / factor_product <= FACTOR_TOL:
         hist = rescale_all(hist, med)           # history predates the action
+        moved = True
         notes.append(f"history rescaled by {med:.4g} to meet the new rows")
     elif unseen and abs(med - factor_product * unseen_product) \
             / (factor_product * unseen_product) <= FACTOR_TOL:
@@ -482,6 +525,7 @@ def update_one(symbol, hist, new, splits, from_date, settled_through=None):
         # first branch above takes it, unchanged. And a gap the claim does not
         # explain still quarantines below.
         hist = rescale_all(hist, med)
+        moved = True
         for d, f in unseen:
             applied.append((d, f))
         notes.append(f"feed had already adjusted for "
@@ -497,6 +541,8 @@ def update_one(symbol, hist, new, splits, from_date, settled_through=None):
     if problems:
         return None, "quarantined", notes + problems
 
+    if moved and actions_out is not None:
+        actions_out.extend(applied)
     gained = len(joined) - len(hist)
     notes.append(f"{gained} new rows"
                  + (f", {len(applied)} corporate action(s) accepted" if applied else ""))
@@ -569,13 +615,19 @@ def run(symbols=None, dry_run=False):
             time.sleep(REQUEST_DELAY)
             continue
 
-        frame, status, notes = update_one(sym, hist, new, splits, last, settled_through)
+        acts = []
+        frame, status, notes = update_one(sym, hist, new, splits, last, settled_through,
+                                          actions_out=acts)
         report[sym] = dict(status=status, notes=notes)
         if status == "quarantined":
             quarantined.append(sym)
             print(f"[{i}/{len(files)}] {sym}: QUARANTINED — {'; '.join(notes)}")
         elif status == "ok":
             if not dry_run:
+                if acts:
+                    record_actions(sym, acts)
+                    print(f"    corporate action recorded in {CA_LEDGER}: "
+                          + ", ".join(f"{pd.Timestamp(d).date()} x{f:g}" for d, f in acts))
                 atomic_write(frame, path)
             print(f"[{i}/{len(files)}] {sym}: {notes[-1]}")
         time.sleep(REQUEST_DELAY)
@@ -887,6 +939,42 @@ def selftest():
     passed = all(last_settled_date(t) == want for t, want in checks)
     report("the settle clock: 09:37 holds the day back, 19:00 and 03:30 next day do not",
            passed, ", ".join(f"{t:%d %H:%M}->{last_settled_date(t)}" for t, _ in checks[:3]))
+
+    # 24-27. The corporate-action ledger (HANDOVER 9.1). The acceptance test
+    #        undoes whatever is written here, so what is written must be exactly
+    #        "an action that moved the stored prices" - no more, no less.
+    ex = rng[100]
+    gsplit = base.iloc[95:].copy()
+    for c in ("Open", "High", "Low", "Close"):
+        gsplit.loc[gsplit.Date >= ex, c] = gsplit.loc[gsplit.Date >= ex, c] / 5.0
+    acts = []
+    _, st24, _ = update_one("T", hist, gsplit, [(ex, 5.0)], hist.Date.max(), actions_out=acts)
+    report("a genuine split that rescaled the history is reported for the ledger",
+           st24 == "ok" and len(acts) == 1 and acts[0][1] == 5.0, str(acts))
+
+    acts = []
+    done = rescale_all(base.iloc[:100].copy(), 5.0)
+    _, st25, _ = update_one("K", done, gsplit, [(ex, 5.0)], done.Date.max(), actions_out=acts)
+    report("a split the history ALREADY reflects is NOT reported (it changed nothing)",
+           st25 == "ok" and acts == [], str(acts))
+
+    acts = []
+    flat = base.iloc[95:].copy()                       # ZEEL: factor claimed, price ignored
+    update_one("Z", hist, flat, [(ex, 22.0)], hist.Date.max(), actions_out=acts)
+    report("a refused non-equity action is never reported", acts == [], str(acts))
+
+    import tempfile as _tf
+    with _tf.TemporaryDirectory() as td:
+        ledger = os.path.join(td, "corporate_actions.csv")
+        n1 = record_actions("TECHM", [(pd.Timestamp("2026-11-30"), 2.0)], ledger)
+        n2 = record_actions("TECHM", [(pd.Timestamp("2026-11-30"), 2.0)], ledger)   # re-run
+        n3 = record_actions("XYZ", [(pd.Timestamp("2026-12-02"), 0.1)], ledger)      # consolidation
+        led = pd.read_csv(ledger)
+        passed = (n1 == 1 and n2 == 0 and n3 == 1 and len(led) == 2
+                  and list(led.columns) == ["symbol", "ex_date", "factor", "applied"]
+                  and not led.applied.any() and led.ex_date.iloc[0] == "2026-11-30")
+        report("ledger: one line per symbol+ex-date, idempotent, format the ingest reads",
+               passed, f"{n1},{n2},{n3} rows={len(led)}")
 
     print("\n" +("ALL CHECKS PASSED" if ok else "SOME CHECKS FAILED"))
     return 0 if ok else 1

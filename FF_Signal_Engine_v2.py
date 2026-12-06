@@ -187,6 +187,55 @@ MICRO = ["Micro Cap"]
 # Raise this date only when the reference is regenerated on purpose.
 FROZEN_BEFORE = "2026-04-01"
 
+# Corporate actions after the reference was issued.
+# The reference holds prices as they stood on the day it was generated. The OHLC
+# updater rescales the stored history at every split, bonus or consolidation
+# (that is its job; without it every split fakes a 40% drawdown), so from that
+# day on the engine's prices for any older trade sit on a different scale than
+# the reference's - by exactly the action's factor. Nothing about the RULES
+# changed, and the first such event (Tech Mahindra's 1:1 bonus, ex 30 Nov 2026)
+# stopped the daily run. Instead of editing the frozen reference or patching one
+# symbol at a time, the test now does what the updater did to the data, in
+# reverse: it divides the reference's pre-ex-date prices by the factor recorded
+# in corporate_actions.csv, and only then compares.
+#
+# What this does NOT relax, and must never be extended to:
+#   * the set of trades, their dates, exit reasons and exit dates - exact;
+#   * ret_pct - exact (0.01 pp). A split cannot change a return, so this column
+#     is the proof that an adjusted trade is still the same trade;
+#   * an action must be in the ledger. The updater writes a line only for an
+#     action whose declared factor agreed with the price move it observed
+#     (FACTOR_TOL) AND that really rescaled the stored history. A scale gap
+#     with no ledger line still fails, loudly, exactly as before.
+# The tolerance on an ADJUSTED price is wider than PRICE_TOL, because the value
+# has been through the six-figure rounding twice and through a division; it is
+# still thousands of times finer than any factor a real action can have.
+CA_LEDGER = "corporate_actions.csv"
+PRICE_TOL_ADJ = 5e-5
+
+
+def load_actions(path=CA_LEDGER):
+    """symbol, ex_date, factor from the ledger; empty frame when absent."""
+    if not os.path.exists(path):
+        return pd.DataFrame(columns=["symbol", "ex_date", "factor"])
+    ca = pd.read_csv(path, parse_dates=["ex_date"])
+    return ca[["symbol", "ex_date", "factor"]].dropna()
+
+
+def reference_scale(ca, symbols, dates):
+    """For each (symbol, date): the product of factors of recorded actions whose
+    ex-date is AFTER that date - the amount by which the reference's price on
+    that date is above the engine's. 1.0 when there is none."""
+    out = np.ones(len(symbols))
+    if ca.empty:
+        return out
+    by = {k: g for k, g in ca.groupby("symbol")}
+    for i, (sy, d) in enumerate(zip(symbols, dates)):
+        g = by.get(sy)
+        if g is not None:
+            out[i] = float(np.prod(g.loc[g.ex_date > d, "factor"].values))
+    return out
+
 
 def verify(ref_path, analysis_end):
     t, mt = build(N500, analysis_end)
@@ -225,12 +274,27 @@ def verify(ref_path, analysis_end):
     # measure has to match the quantity.
     PRICE_TOL = 1e-5          # relative, the precision 6 significant figures gives
     RET_TOL   = 0.01          # absolute, percentage points
+    ca = load_actions()
+    syms = [c[0] for c in common]
+    k_entry = reference_scale(ca, syms, [c[1] for c in common])
+    k_trig  = reference_scale(ca, syms, m.trigger_date.values)
+    adj = (k_entry != 1.0) | (k_trig != 1.0)
+    if adj.any():
+        print(f"  corporate-action scale applied to {int(adj.sum())} reference trade(s) "
+              f"(ledger {CA_LEDGER}): "
+              + ", ".join(sorted({f"{common[i][0]} x{k_entry[i]:g}" for i in np.where(adj)[0]})))
     for col, tol, absolute in (("entry_price", PRICE_TOL, False),
                                ("target_ath", PRICE_TOL, False),
                                ("ret_pct", RET_TOL, True)):
-        diff = (m[col].values - r[col].values)
-        bad = (np.abs(diff) > tol) if absolute else \
-              (np.abs(diff) > tol * np.maximum(1.0, np.abs(r[col].values)))
+        ref_vals = r[col].values.astype(float)
+        tol_v = np.full(len(ref_vals), tol)
+        if col == "entry_price":
+            ref_vals = ref_vals / k_entry; tol_v = np.where(k_entry != 1.0, PRICE_TOL_ADJ, tol)
+        elif col == "target_ath":
+            ref_vals = ref_vals / k_trig;  tol_v = np.where(k_trig != 1.0, PRICE_TOL_ADJ, tol)
+        diff = (m[col].values - ref_vals)
+        bad = (np.abs(diff) > tol_v) if absolute else \
+              (np.abs(diff) > tol_v * np.maximum(1.0, np.abs(ref_vals)))
         if bad.any():
             ok = False
             unit = "percentage points" if absolute else "relative"
@@ -239,7 +303,7 @@ def verify(ref_path, analysis_end):
             for idx in np.where(bad)[0][:6]:
                 s, d = common[idx]
                 print(f"     {s:12} {d.date()}  engine {m[col].values[idx]:.6f} "
-                      f"vs reference {r[col].values[idx]:.6f}")
+                      f"vs reference {ref_vals[idx]:.6f}")
     rb = (m.reason.values != r.reason.values)
     if rb.any():
         ok = False
