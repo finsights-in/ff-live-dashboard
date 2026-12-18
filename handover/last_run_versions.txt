@@ -8,7 +8,7 @@ lxml==6.2.1
 numpy==2.5.5
 pandas==3.1.2
 peewee==4.5.3
-platformdirs==4.15.1
+platformdirs==4.16.0
 protobuf==7.37.0
 pycparser==3.12
 python-dateutil==4.0.0
@@ -19,4 +19,4 @@ typing_extensions==4.16.0
 tzdata==2026.6
 urllib3==2.8.1
 websockets==17.4
-yfinance==1.8.0
+yfinance==1.9.0
